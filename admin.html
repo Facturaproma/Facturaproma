@@ -1418,12 +1418,12 @@
                     <div class="stat-trend" id="tierTrialNote">—</div>
                 </div>
                 <div class="stat-card accent">
-                    <div class="stat-label">📅 Mensuel · 49 DH</div>
+                    <div class="stat-label">📅 Ancien Mensuel · 49 DH</div>
                     <div class="stat-value" id="tierMonthlyCount">0</div>
                     <div class="stat-trend" id="tierMonthlyNote">—</div>
                 </div>
                 <div class="stat-card success">
-                    <div class="stat-label">🏆 Annuel · 449 DH</div>
+                    <div class="stat-label">🏆 Ancien Annuel · 449 DH</div>
                     <div class="stat-value" id="tierAnnualCount">0</div>
                     <div class="stat-trend" id="tierAnnualNote">—</div>
                 </div>
@@ -1437,19 +1437,21 @@
                         <tr>
                             <th>Fonctionnalité</th>
                             <th style="text-align: center;">🆓 Essai<br><small style="font-weight: 400;">30 jours</small></th>
-                            <th style="text-align: center;">📅 Mensuel<br><small style="font-weight: 400;">49 DH / 30 j</small></th>
-                            <th style="text-align: center;">🏆 Annuel<br><small style="font-weight: 400;">449 DH / 365 j</small></th>
+                            <th style="text-align: center;">⭐ Essentielle<br><small style="font-weight: 400;">99 DH / mois · 700 DH / an</small></th>
+                            <th style="text-align: center;">🏆 Pro<br><small style="font-weight: 400;">179 DH / mois · 1 300 DH / an</small></th>
                         </tr>
                     </thead>
                     <tbody>
+                        <tr><td><strong>Utilisateurs</strong><br><small style="color: var(--ink-mute);">Pro : le titulaire et un collaborateur invité</small></td><td align="center">1</td><td align="center">1</td><td align="center">2</td></tr>
                         <tr><td><strong>Factures, devis, clients, produits</strong><br><small style="color: var(--ink-mute);">Mentions Maroc, ICE, TVA, délais loi 69-21</small></td><td align="center">✅</td><td align="center">✅</td><td align="center">✅</td></tr>
-                        <tr><td><strong>Paiements, relances, CNSS / impôts</strong></td><td align="center">✅</td><td align="center">✅</td><td align="center">✅</td></tr>
+                        <tr><td><strong>Paiements, relances, TVA</strong></td><td align="center">✅</td><td align="center">✅</td><td align="center">✅</td></tr>
                         <tr><td><strong>Sauvegarde cloud multi-appareils</strong></td><td align="center">✅</td><td align="center">✅</td><td align="center">✅</td></tr>
-                        <tr><td><strong>Export comptable (CSV)</strong></td><td align="center">✅</td><td align="center">✅</td><td align="center">✅</td></tr>
+                        <tr><td><strong>CNSS</strong><br><small style="color: var(--ink-mute);">Rubrique réservée à Pro</small></td><td align="center">✅</td><td align="center">❌</td><td align="center">✅</td></tr>
+                        <tr><td><strong>Rapports et exports comptables</strong><br><small style="color: var(--ink-mute);">Rubrique réservée à Pro</small></td><td align="center">✅</td><td align="center">❌</td><td align="center">✅</td></tr>
                         <tr><td><strong>PDF sans filigrane</strong></td><td align="center">❌</td><td align="center">✅</td><td align="center">✅</td></tr>
                         <tr><td><strong>Logo personnalisé sur les PDF</strong></td><td align="center">❌</td><td align="center">✅</td><td align="center">✅</td></tr>
                         <tr><td><strong>Après expiration</strong><br><small style="color: var(--ink-mute);">Lecture seule : consultation, PDF et export restent possibles</small></td><td align="center">Lecture seule</td><td align="center">Lecture seule</td><td align="center">Lecture seule</td></tr>
-                        <tr><td><strong>Économie vs mensuel</strong></td><td align="center">—</td><td align="center">—</td><td align="center">139 DH (−24 %)</td></tr>
+                        <tr><td><strong>Économie annuel vs 12 mois</strong><br><small style="color: var(--ink-mute);">Prix TTC</small></td><td align="center">—</td><td align="center">488 DH (−41 %)</td><td align="center">848 DH (−39 %)</td></tr>
                     </tbody>
                 </table>
                 </div>
@@ -3194,7 +3196,7 @@ function acctStatusBadge(a) {
 function relanceMessage(kind, a) {
     const d = acctDaysLeft(a);
     const when = a._exp ? formatDate(a.expires_at) : '';
-    const offers = 'Mensuel 49 DH/mois ou Annuel 449 DH/an';
+    const offers = 'Essentielle 99 DH/mois ou 700 DH/an, Pro 179 DH/mois ou 1 300 DH/an (prix TTC)';
     if (kind === 'trial_ending') {
         const left = d <= 0 ? "aujourd'hui" : `dans ${d} jour${d > 1 ? 's' : ''}`;
         return `Bonjour,\nVotre essai FacturaPro se termine ${left}. Pour continuer à créer vos factures et devis sans interruption : ${offers}.\nRépondez à ce message et je vous envoie votre code d'activation.\n— FacturaPro`;
