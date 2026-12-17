@@ -242,6 +242,18 @@
         return { queued: ops.length };
       },
 
+      // Document DÉJÀ enregistré par le serveur, dans la même transaction que son numéro (avoir : credit_emit, sql/77) :
+      // il entre dans l'instantané et les versions SANS être renvoyé (le commit suivant de la même liste ne voit aucune différence).
+      adopt(key, doc, version) {
+        if (S.mode !== 'documents' || S.dead || !doc || !doc.id || (key !== 'invoices' && key !== 'quotes') || !S.snaps[key]) return false;
+        if (S.queue.some((q) => q.key === key && q.id === doc.id)) return false;     // déjà en file : le chemin normal s'en charge
+        S.rev++;
+        S.snaps[key].set(doc.id, { canon: canon(doc), doc: clone(doc) });
+        if (version != null) { S.versions[dkey(docType(key, doc), doc.id)] = version; wr('fpd_v_' + userId, S.versions); }
+        emit();
+        return true;
+      },
+
       flushSoon() { if (S.mode === 'documents' && !S.halted && isOnline()) { S.attempts = 0; Promise.resolve().then(() => api.flush()); } },
 
       // ----- envoi séquentiel, sans boucle de réessai -----

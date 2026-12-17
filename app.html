@@ -9642,14 +9642,20 @@ async function createCreditFromInvoice(id) {
     // Avoir COMMERCIAL ≠ retour PHYSIQUE : le stock n'est remis que si l'utilisateur déclare la marchandise revenue (quantités par ligne)
     const returnLines = await askCreditReturn(original);
     if (returnLines === null) return;      // fenêtre fermée : rien n'est créé
-    let numeroAvoir;
-    try { numeroAvoir = await getNextNumber('credit'); }
-    catch (e) { if (e instanceof NumberingError) { showToast(e.message, 'error'); return; } throw e; }
-    
-    // Créer l'avoir avec items en NÉGATIF
+    // Lignes de l'avoir (montants en NÉGATIF), calculées AVANT le numéro pour le contrôle serveur
+    const creditId = uuid();
+    const creditItems = (original.items || []).map(item => ({
+        ...item,
+        quantity: -Math.abs(item.quantity || 0),  // Quantité négative
+        totalHT: -Math.abs(item.totalHT || 0),
+        totalTVA: -Math.abs(item.totalTVA || 0),
+        totalTTC: -Math.abs(item.totalTTC || 0)
+    }));
+    const creditTotals = { totalHT: -Math.abs(original.totalHT || original.subtotal || 0), totalTVA: -Math.abs(original.totalTVA || 0), totalTTC: -Math.abs(original.totalTTC || 0) };
+    // Créer l'avoir avec items en NÉGATIF (numéro attribué ensuite par le serveur)
     const credit = {
-        id: uuid(),
-        number: numeroAvoir,
+        id: creditId,
+        number: null,
         type: 'credit',
         relatedInvoiceId: original.id,
         relatedInvoiceNumber: original.number,
@@ -9659,16 +9665,8 @@ async function createCreditFromInvoice(id) {
         clientAddress: original.clientAddress,
         date: todayISO(),
         dueDate: todayISO(),
-        items: (original.items || []).map(item => ({
-            ...item,
-            quantity: -Math.abs(item.quantity || 0),  // Quantité négative
-            totalHT: -Math.abs(item.totalHT || 0),
-            totalTVA: -Math.abs(item.totalTVA || 0),
-            totalTTC: -Math.abs(item.totalTTC || 0)
-        })),
-        totalHT: -Math.abs(original.totalHT || original.subtotal || 0),
-        totalTVA: -Math.abs(original.totalTVA || 0),
-        totalTTC: -Math.abs(original.totalTTC || 0),
+        items: creditItems,
+        ...creditTotals,
         status: 'sent',
         notes: `Avoir relatif à la facture ${original.number}\nMotif : ${reason}`,
         paymentTerms: '0',
@@ -9676,6 +9674,16 @@ async function createCreditFromInvoice(id) {
         ...creditFiscalOf(original),       // régime fiscal de la facture d'origine (exonération, motif, attestation) recopié à l'identique
         createdAt: new Date().toISOString()
     };
+    // Émission atomique (sql/77) ; à défaut, contrôle serveur (avoir saisi ailleurs, retours déjà faits, période close) PUIS numéro
+    const em = await creditEmitAtomic(credit);
+    if (em.status === 'refused' || em.status === 'unknown') { showToast(em.message, 'error'); return; }
+    if (em.status === 'unavailable') {
+        const chk = await creditServerCheck(credit);
+        if (chk.ok === false) { showToast(chk.message, 'error'); return; }
+        try { credit.number = await getNextNumber('credit'); }
+        catch (e) { if (e instanceof NumberingError) { showToast(e.message, 'error'); return; } throw e; }
+    }
+    const numeroAvoir = credit.number;
     
     invoices.push(credit);
     Storage.set('invoices', invoices);
@@ -9724,14 +9732,133 @@ function creditableLines(inv, invoices) {
         return { idx, it, qtyLeft: qtyMax, htLeft, origPrice, restPrice: Math.min(origPrice, restPrice) };
     }).filter(x => x.qtyLeft > 0 && x.htLeft > 0.005);
 }
+// Retours en stock déjà déclarés par les avoirs (même règle que le serveur, sql/66 + sql/75) : une sortie d'origine
+// ne peut pas revenir en stock plus qu'elle n'est sortie. Contrôlé AVANT la prise du numéro d'avoir (série continue).
+// Le contrôle local porte sur les données de CET appareil ; le contrôle serveur (creditServerCheck, sql/77) tranche ensuite.
+// Ligne d'origine d'une ligne d'avoir : srcIdx (avoir partiel), à défaut le même rang (avoir total, ancien format).
+function creditReturnSrcIdx(it, idx) {
+    return Number.isInteger(Number(it.srcIdx)) && it.srcIdx !== '' && it.srcIdx != null ? Number(it.srcIdx) : idx;
+}
+// Sortie du BL à laquelle le serveur rattache le retour d'une ligne issue de ce BL : la PREMIÈRE sortie du BL pour ce produit,
+// dans l'ordre des clés (sql/75 : ORDER BY idem_key LIMIT 1), plafonnée à SA quantité. null : BL absent du cache local.
+function blReturnMove(fromDelivery, productId) {
+    const pre = `bl:${fromDelivery}:`, ms = [];
+    blList().forEach(d => (d.stockMoves || []).forEach(m => { if (m && m.productId === productId && String(m.key || '').startsWith(pre)) ms.push(m); }));
+    if (!ms.length) return null;
+    ms.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return ms[0];
+}
+// Sortie d'origine d'une ligne (de facture : src = son rang ; d'avoir : src = sa ligne d'origine), comme sql/75 :
+// ligne issue d'un BL → sortie du BL (quantité de cette sortie) ; sinon inv:<facture>:<ligne d'origine> (quantité de la ligne facturée).
+function creditReturnTarget(invId, it, src) {
+    if (it && it.fromDelivery) {
+        const m = blReturnMove(it.fromDelivery, it.productId);
+        if (m) return { key: m.key, out: stockRound(Math.abs(Number(m.qty) || 0)) };
+        return { key: `bl?:${it.fromDelivery}:${it.productId || ''}`, out: null };      // BL inconnu ici : le serveur tranchera
+    }
+    return { key: `inv:${invId}:${src}`, out: null };
+}
+function invoiceReturnKey(inv, idx) { return creditReturnTarget(inv.id, (inv.items || [])[idx] || {}, idx).key; }
+// Par sortie d'origine : { out : quantité sortie, back : quantité déjà revenue par les avoirs émis connus de cet appareil }
+function invoiceReturnState(inv, invoices) {
+    const st = new Map();
+    (inv.items || []).forEach((it, idx) => {
+        if (!it || !it.productId) return;
+        const t = creditReturnTarget(inv.id, it, idx), cur = st.get(t.key) || { out: 0, back: 0 };
+        cur.out = t.out != null ? t.out : stockRound(cur.out + Math.abs(Number(it.quantity) || 0));
+        st.set(t.key, cur);
+    });
+    creditsOfInvoice(inv, invoices).forEach(c => (Array.isArray(c.returnLines) ? c.returnLines : []).forEach(r => {
+        const i = Number(r && r.idx), it = Number.isInteger(i) && i >= 0 ? (c.items || [])[i] : null;
+        if (!it || !it.productId) return;
+        // le serveur retient au plus la quantité de la ligne d'avoir
+        const q = stockRound(Math.min(Math.abs(Number(it.quantity) || 0), Math.abs(Number(r.qty) || 0)));
+        if (!(q >= 0.001)) return;
+        const k = creditReturnTarget(inv.id, it, creditReturnSrcIdx(it, i)).key, cur = st.get(k) || { out: 0, back: 0 };
+        cur.back = stockRound(cur.back + q);
+        st.set(k, cur);
+    }));
+    return st;
+}
+// Contrôle serveur AVANT la prise du numéro d'avoir (sql/77 credit_check, lecture seule) : plafond des avoirs, période close et
+// retours en stock vérifiés sur les données du SERVEUR (avoirs saisis sur d'autres appareils, sorties réelles des BL).
+// { ok: true } | { ok: false, message } (rien n'est créé, aucun numéro pris) | { ok: null } (serveur sans sql/77 : contrôle local seul)
+async function creditServerCheck(credit) {
+    const cloud = typeof USE_SUPABASE !== 'undefined' && USE_SUPABASE && typeof supaClient !== 'undefined' && supaClient && Storage._currentUserId;
+    if (!cloud) return { ok: null };
+    if (navigator.onLine === false) return { ok: false, message: 'Hors connexion : avoir non créé, aucun numéro utilisé. Réessayez une fois reconnecté.' };
+    try {
+        const { data, error } = await supaClient.rpc('credit_check', { p_doc: credit });
+        if (error) {
+            if (error.code === 'PGRST202' || error.code === '42883' || /Could not find the function/i.test(String(error.message || ''))) return { ok: null };
+            return { ok: false, message: 'Vérification de l\'avoir impossible (' + String(error.message || error.code || '').slice(0, 90) + ') : avoir non créé, aucun numéro utilisé.' };
+        }
+        if (data && data.ok === false) return { ok: false, message: creditCheckMessage(credit, Array.isArray(data.problemes) ? data.problemes : []) };
+        if (data && data.ok === true) return { ok: true };
+        return { ok: false, message: 'Réponse inattendue du serveur : avoir non créé, aucun numéro utilisé.' };
+    } catch (e) {
+        return { ok: false, message: 'Serveur injoignable : avoir non créé, aucun numéro utilisé. Réessayez dans un instant.' };
+    }
+}
+// Émission ATOMIQUE d'un avoir (sql/77 credit_emit) : contrôle, numéro et enregistrement dans UNE transaction serveur.
+// Refus ou erreur : rien n'est créé et aucun numéro n'est consommé, même avec deux appareils au même instant.
+// → { status: 'emitted', number, version } | { status: 'refused', message } | { status: 'unknown', message }
+//   | { status: 'unavailable' } (serveur sans sql/77, mode ancien, hors nouveau stockage : chemin habituel)
+async function creditEmitAtomic(credit) {
+    const cloud = typeof USE_SUPABASE !== 'undefined' && USE_SUPABASE && typeof supaClient !== 'undefined' && supaClient && Storage._currentUserId;
+    const store = typeof DocStoreGlue !== 'undefined' && DocStoreGlue.mode === 'documents' && DocStoreGlue.store && typeof DocStoreGlue.store.adopt === 'function' ? DocStoreGlue.store : null;
+    if (!cloud || !store) return { status: 'unavailable' };
+    if (navigator.onLine === false) return { status: 'refused', message: 'Hors connexion : avoir non créé, aucun numéro utilisé. Réessayez une fois reconnecté.' };
+    const counter = Storage.get('counter', { invoice: 0, quote: 0, credit: 0 });
+    const company = Storage.get('company', {}) || {};
+    const args = { p_doc: credit, p_prefix: company.creditPrefix || 'AVR', p_year: new Date().getFullYear(), p_floor: counter.credit || 0 };
+    for (let attempt = 0; attempt < 2; attempt++) {
+        let res;
+        try { res = await supaClient.rpc('credit_emit', args); } catch (e) { res = { error: { message: String((e && e.message) || e), network: true } }; }
+        const { data, error } = res || {};
+        if (!error) {
+            if (data && data.ok === false) return { status: 'refused', message: creditCheckMessage(credit, Array.isArray(data.problemes) ? data.problemes : []) };
+            if (data && data.ok === true && data.number) {
+                credit.number = data.number;
+                counter.credit = Math.max(Number(data.n) || 0, counter.credit || 0);
+                Storage.set('counter', counter);
+                store.adopt('invoices', credit, data.version);       // déjà enregistré : le prochain enregistrement de la liste ne le renvoie pas
+                return { status: 'emitted', number: data.number, version: data.version };
+            }
+            return { status: 'unknown', message: 'Réponse inattendue du serveur : actualisez la liste des avoirs avant de recommencer.' };
+        }
+        const msg = String(error.message || '');
+        if (error.code === 'PGRST202' || error.code === '42883' || /Could not find the function/i.test(msg) || /PREFIXE_INVALIDE|ANNEE_INVALIDE/.test(msg)) return { status: 'unavailable' };
+        if (!(error.network || /fetch|network|timeout|timed out|load failed/i.test(msg))) return { status: 'refused', message: creditEmitError(msg) };
+        // réseau : un 2e essai avec le MÊME avoir est sans risque (credit_emit est idempotent sur l'identifiant de l'avoir)
+    }
+    return { status: 'unknown', message: 'Réponse du serveur perdue : actualisez la liste des avoirs avant de recommencer (l\'avoir a peut-être été créé).' };
+}
+function creditEmitError(msg) {
+    if (/RETOUR_SUPERIEUR_A_LA_SORTIE/.test(msg)) return 'Avoir refusé : le retour en stock dépasse ce qui reste (un autre appareil vient d\'enregistrer un retour). Aucun numéro utilisé.';
+    if (/AVOIR_SUPERIEUR_FACTURE/.test(msg)) return 'Avoir refusé : il dépasse le reste à créditer (un autre appareil vient d\'enregistrer un avoir). Aucun numéro utilisé.';
+    if (/LICENCE_INACTIVE/.test(msg)) return 'Licence inactive : avoir non créé.';
+    if (/DROIT_INSUFFISANT/.test(msg)) return 'Droits insuffisants pour créer un avoir.';
+    if (/PERIODE|CLOTUR/i.test(msg)) return 'Période clôturée : avoir non créé à cette date.';
+    return 'Avoir refusé par le serveur (' + msg.slice(0, 90) + '). Aucun numéro utilisé.';
+}
+function creditCheckMessage(credit, probs) {
+    const p = probs[0] || {}, line = (i) => ((credit.items || [])[i] || {}).description || 'ligne', l0 = Array.isArray(p.lignes) ? p.lignes[0] : undefined;
+    if (p.code === 'AVOIR_SUPERIEUR_FACTURE') return `Avoir refusé : il dépasse le reste à créditer de la facture (${formatCurrency(Number(p.reste) || 0)}), avoirs saisis sur d'autres appareils compris.`;
+    if (p.code === 'RETOUR_SUPERIEUR_A_LA_SORTIE') return `« ${line(l0)} » : au plus ${stockFmt(Number(p.reste) || 0)} peut encore revenir en stock (${stockFmt(Number(p.deja_revenu) || 0)} déjà revenu(s) sur ${stockFmt(Number(p.sorti) || 0)} sorti(s), tous appareils confondus).`;
+    if (p.code === 'RETOUR_PRODUIT_DIFFERENT') return `« ${line(l0)} » : le produit ne correspond pas à la sortie de stock d'origine.`;
+    if (p.code === 'PERIODE_CLOTUREE') return 'Période clôturée : avoir non créé à cette date.';
+    return 'Avoir refusé par le serveur.';
+}
 // Reste créditable (TTC) d'une facture
 function invoiceCreditableTTC(inv, invoices) {
     return money2(Math.max(0, Math.abs(money2(inv.totalTTC)) - invoiceCreditedAmount(inv, invoices)));
 }
 // Calcule les lignes d'un avoir partiel à partir des saisies [{ idx, qty, price, ret }] ; renvoie { items, returnLines, totals } ou { error }
-function buildPartialCredit(inv, invoices, input) {
+function buildPartialCredit(inv, invoices, input, opts) {
     const lines = creditableLines(inv, invoices), items = [], returnLines = [];
     const products = Storage.get('products', []) || [];
+    const returns = invoiceReturnState(inv, invoices), asked = new Map();
     for (const x of input) {
         const qty = stockRound(Number(x.qty) || 0);
         if (!(qty > 0)) continue;
@@ -9749,6 +9876,11 @@ function buildPartialCredit(inv, invoices, input) {
         if (ret > 0) {
             if (!(p && p.trackStock)) return { error: 'Retour en stock impossible : produit non suivi' };
             if (ret > qty + 0.0005) return { error: `« ${orig.description || 'ligne'} » : quantité revenue supérieure à la quantité créditée` };
+            const k = invoiceReturnKey(inv, l.idx), s = returns.get(k) || { out: 0, back: 0 };
+            const left = stockRound(Math.max(0, s.out - s.back)), now = stockRound((asked.get(k) || 0) + ret);
+            // returnLimit : refus fondé sur les seules données locales ; le contrôle serveur (sql/77), s'il existe, tranche à la validation
+            if (now > left + 0.0005 && !(opts && opts.skipReturnLimit)) return { returnLimit: true, error: `« ${orig.description || 'ligne'} » : au plus ${stockFmt(left)} peut encore revenir en stock (${stockFmt(s.back)} déjà revenu(s) sur ${stockFmt(s.out)} sorti(s))` };
+            asked.set(k, now);
             returnLines.push({ idx: items.length, qty: ret });
         }
         items.push({ ...orig, srcIdx: l.idx, price, ...(orig.unitPrice !== undefined ? { unitPrice: price } : {}),
@@ -9810,21 +9942,35 @@ async function createPartialCredit(id) {
         if (busy) return;
         const reason = modal.querySelector('.cr-p-reason').value.trim();
         const all = Storage.get('invoices', []);
-        const b = buildPartialCredit(original, all, read());
-        if (b.error) return showToast(b.error, 'error');
+        let b = buildPartialCredit(original, all, read());
+        if (b.error && !b.returnLimit) return showToast(b.error, 'error');
         if (reason.length < 3) return showToast('Indiquez le motif de l\'avoir (3 caractères minimum)', 'error');
         busy = true;
-        let numeroAvoir;
-        try { numeroAvoir = await getNextNumber('credit'); }
-        catch (e) { busy = false; if (e instanceof NumberingError) { showToast(e.message, 'error'); return; } throw e; }
+        // Contrôle serveur AVANT le numéro : un avoir refusé ne consomme jamais de numéro (série continue, CGI art. 145).
+        // Refus local sur le seul retour en stock : le serveur, qui voit tous les appareils et les sorties réelles des BL, arbitre.
+        const localRefus = b.error || null;
+        if (localRefus) b = buildPartialCredit(original, all, read(), { skipReturnLimit: true });
+        if (b.error) { busy = false; return showToast(b.error, 'error'); }
+        const creditId = uuid();
         const credit = {
-            id: uuid(), number: numeroAvoir, type: 'credit', partial: true,
+            id: creditId, number: null, type: 'credit', partial: true,
             relatedInvoiceId: original.id, relatedInvoiceNumber: original.number,
             clientId: original.clientId, clientName: original.clientName, clientICE: original.clientICE, clientAddress: original.clientAddress,
             date: todayISO(), dueDate: todayISO(), items: b.items, ...b.totals, status: 'sent',
             notes: `Avoir partiel relatif à la facture ${original.number}\nMotif : ${reason}`,
             paymentTerms: '0', returnLines: b.returnLines, ...creditFiscalOf(original), createdAt: new Date().toISOString()
         };
+        // 1) émission atomique (contrôle + numéro + enregistrement en une transaction) ; 2) à défaut : contrôle serveur PUIS numéro
+        const em = await creditEmitAtomic(credit);
+        if (em.status === 'refused' || em.status === 'unknown') { busy = false; return showToast(em.message, 'error'); }
+        if (em.status === 'unavailable') {
+            const chk = await creditServerCheck(credit);
+            if (chk.ok === false) { busy = false; return showToast(chk.message, 'error'); }
+            if (chk.ok === null && localRefus) { busy = false; return showToast(localRefus, 'error'); }
+            try { credit.number = await getNextNumber('credit'); }
+            catch (e) { busy = false; if (e instanceof NumberingError) { showToast(e.message, 'error'); return; } throw e; }
+        }
+        const numeroAvoir = credit.number;
         const fresh = Storage.get('invoices', []);
         fresh.push(credit);
         Storage.set('invoices', fresh);
@@ -10958,8 +11104,7 @@ function stockLines(doc, type, prefix) {
 // Ligne venue d'un BL → sortie du BL (même produit) ; sinon → sortie de la facture (même rang de ligne).
 function creditReturnOf(credit, it, idx) {
     if (it.fromDelivery) {
-        const bl = blList().find(d => d.id === it.fromDelivery);
-        const m = bl && (bl.stockMoves || []).find(x => x.productId === it.productId);
+        const m = blReturnMove(it.fromDelivery, it.productId);     // même sortie que sql/75 (première dans l'ordre des clés)
         if (m) return m.key;
     }
     // Ligne d'origine de la facture : srcIdx (avoir partiel ne reprenant qu'une partie des lignes), à défaut le même rang (comme sql/75)
