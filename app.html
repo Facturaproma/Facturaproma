@@ -10250,6 +10250,9 @@ async function _persistEditor(forceStatus = null) {
             // Période clôturée (sql/40) : une facture ne peut pas être émise à une date clôturée (aucun numéro n'est consommé)
             await finLoadLock();
             if (finIsClosed(document.getElementById('editorDate').value)) { showToast(finClosedMsg(), 'error'); return null; }
+            // Garde d'émission (sql/72) : contrôlée ICI, avant la prise du numéro, pour ne jamais consommer un numéro que le serveur refuserait
+            // (série continue, CGI art. 145-III). Une ligne de remise à prix négatif reste permise si le total reste positif ou nul.
+            if (totalTTC < 0) { showToast(stockT('Le total de la facture ne peut pas être négatif : pour rembourser ou corriger, créez un avoir. La facture n\'a pas été émise.', 'لا يمكن أن يكون مجموع الفاتورة سالبًا: لإرجاع مبلغ أو تصحيحه، أنشئ إشعارًا دائنًا. لم تُصدَر الفاتورة.'), 'error', 8000); return null; }
             // Stock physique (sql/66) : si une sortie est impossible, la facture n'est pas émise et aucun numéro n'est consommé.
             const lacks = await stockShortages({ items, date: document.getElementById('editorDate').value });
             if (lacks === null) { showToast(stockT('Impossible de vérifier votre stock pour le moment : vérifiez la connexion puis réessayez. La facture n\'a pas été émise.', 'تعذّر التحقق من مخزونكم حاليا: تحقّقوا من الاتصال ثم أعيدوا المحاولة. لم يتم إصدار الفاتورة.'), 'error', 6000); return null; }
@@ -10959,7 +10962,9 @@ function creditReturnOf(credit, it, idx) {
         const m = bl && (bl.stockMoves || []).find(x => x.productId === it.productId);
         if (m) return m.key;
     }
-    return credit.relatedInvoiceId ? `inv:${credit.relatedInvoiceId}:${idx}` : undefined;
+    // Ligne d'origine de la facture : srcIdx (avoir partiel ne reprenant qu'une partie des lignes), à défaut le même rang (comme sql/75)
+    const src = Number.isInteger(Number(it.srcIdx)) && it.srcIdx !== '' && it.srcIdx != null ? Number(it.srcIdx) : idx;
+    return credit.relatedInvoiceId ? `inv:${credit.relatedInvoiceId}:${src}` : undefined;
 }
 // Sorties à l'émission d'une facture (idempotent : clé facture + ligne).
 async function stockOnInvoiceIssued(inv) {
