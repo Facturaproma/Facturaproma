@@ -9724,6 +9724,38 @@ function creditableLines(inv, invoices) {
         return { idx, it, qtyLeft: qtyMax, htLeft, origPrice, restPrice: Math.min(origPrice, restPrice) };
     }).filter(x => x.qtyLeft > 0 && x.htLeft > 0.005);
 }
+// Retours en stock déjà déclarés par les avoirs (même règle que le serveur, sql/66 + sql/75) : une sortie d'origine
+// ne peut pas revenir en stock plus qu'elle n'est sortie. Contrôlé AVANT la prise du numéro d'avoir (série continue).
+// Ligne d'origine d'une ligne d'avoir : srcIdx (avoir partiel), à défaut le même rang (avoir total, ancien format).
+function creditReturnSrcIdx(it, idx) {
+    return Number.isInteger(Number(it.srcIdx)) && it.srcIdx !== '' && it.srcIdx != null ? Number(it.srcIdx) : idx;
+}
+// Sortie d'origine d'une ligne de facture, comme le serveur : ligne issue d'un BL → sortie du BL pour ce produit ; sinon la ligne elle-même.
+function invoiceReturnKey(inv, idx) {
+    const it = (inv.items || [])[idx] || {};
+    return it.fromDelivery ? `bl:${it.fromDelivery}:${it.productId || ''}` : `inv:${inv.id}:${idx}`;
+}
+// Par sortie d'origine : { out : quantité sortie, back : quantité déjà revenue par les avoirs émis }
+function invoiceReturnState(inv, invoices) {
+    const st = new Map();
+    (inv.items || []).forEach((it, idx) => {
+        if (!it || !it.productId) return;
+        const k = invoiceReturnKey(inv, idx), cur = st.get(k) || { out: 0, back: 0 };
+        cur.out = stockRound(cur.out + Math.abs(Number(it.quantity) || 0));
+        st.set(k, cur);
+    });
+    creditsOfInvoice(inv, invoices).forEach(c => (Array.isArray(c.returnLines) ? c.returnLines : []).forEach(r => {
+        const i = Number(r && r.idx), it = Number.isInteger(i) && i >= 0 ? (c.items || [])[i] : null;
+        if (!it || !it.productId) return;
+        // le serveur retient au plus la quantité de la ligne d'avoir
+        const q = stockRound(Math.min(Math.abs(Number(it.quantity) || 0), Math.abs(Number(r.qty) || 0)));
+        if (!(q >= 0.001)) return;
+        const k = invoiceReturnKey(inv, creditReturnSrcIdx(it, i)), cur = st.get(k) || { out: 0, back: 0 };
+        cur.back = stockRound(cur.back + q);
+        st.set(k, cur);
+    }));
+    return st;
+}
 // Reste créditable (TTC) d'une facture
 function invoiceCreditableTTC(inv, invoices) {
     return money2(Math.max(0, Math.abs(money2(inv.totalTTC)) - invoiceCreditedAmount(inv, invoices)));
@@ -9732,6 +9764,7 @@ function invoiceCreditableTTC(inv, invoices) {
 function buildPartialCredit(inv, invoices, input) {
     const lines = creditableLines(inv, invoices), items = [], returnLines = [];
     const products = Storage.get('products', []) || [];
+    const returns = invoiceReturnState(inv, invoices), asked = new Map();
     for (const x of input) {
         const qty = stockRound(Number(x.qty) || 0);
         if (!(qty > 0)) continue;
@@ -9749,6 +9782,10 @@ function buildPartialCredit(inv, invoices, input) {
         if (ret > 0) {
             if (!(p && p.trackStock)) return { error: 'Retour en stock impossible : produit non suivi' };
             if (ret > qty + 0.0005) return { error: `« ${orig.description || 'ligne'} » : quantité revenue supérieure à la quantité créditée` };
+            const k = invoiceReturnKey(inv, l.idx), s = returns.get(k) || { out: 0, back: 0 };
+            const left = stockRound(Math.max(0, s.out - s.back)), now = stockRound((asked.get(k) || 0) + ret);
+            if (now > left + 0.0005) return { error: `« ${orig.description || 'ligne'} » : au plus ${stockFmt(left)} peut encore revenir en stock (${stockFmt(s.back)} déjà revenu(s) sur ${stockFmt(s.out)} sorti(s))` };
+            asked.set(k, now);
             returnLines.push({ idx: items.length, qty: ret });
         }
         items.push({ ...orig, srcIdx: l.idx, price, ...(orig.unitPrice !== undefined ? { unitPrice: price } : {}),
