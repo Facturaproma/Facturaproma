@@ -2558,7 +2558,7 @@ async function adminMfaStep(mayEnroll) {
     if (fErr) throw fErr;
     const verified = (fl.totp || []).find(f => f.status === 'verified');
     if (verified) return mfaAsk(verified.id, false);
-    if (!mayEnroll) return false; // pas d'activation imposée (client, admin non propriétaire, assistant) : on continue avec le mot de passe seul
+    if (!mayEnroll) return false; // pas d'activation imposée (simple client sans droit d'administration) : l'accès sera refusé ensuite
     // Aucun facteur vérifié : activation obligatoire. On retire d'abord les tentatives abandonnées.
     for (const f of (fl.all || []).filter(f => f.status !== 'verified' && f.factor_type === 'totp')) { try { await supaClient.auth.mfa.unenroll({ factorId: f.id }); } catch (e) {} }
     const { data: en, error: eErr } = await supaClient.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'FacturaPro admin ' + new Date().toISOString().slice(0, 10) });
@@ -2594,9 +2594,11 @@ async function adminLogin() {
 
         // Double authentification AVANT toute lecture de droits : sans code, le serveur ne reconnaît pas l'administrateur
         const ident0 = await supaClient.rpc('admin_whoami');
-        // Activation OBLIGATOIRE pour le propriétaire (compte master) seulement ; les autres admins / assistants gardent l'accès par mot de passe,
-        // et si l'un d'eux a activé la 2FA de lui-même, le code lui est demandé.
-        const mustEnroll = !!(ident0 && ident0.data && ident0.data.is_master);
+        // Activation OBLIGATOIRE pour TOUS les comptes d'administration (propriétaire, admins, assistants) : un compte sans facteur
+        // vérifié active sa double authentification à cette connexion ; un compte qui en a déjà une saisit son code.
+        // Fonctionne avant ET après sql/78 : avant, un admin sans 2FA est reconnu (is_admin) ; après, admin_whoami indique mfa_required.
+        const w0 = (ident0 && ident0.data) || {};
+        const mustEnroll = !!(w0.is_master || w0.is_admin || w0.is_staff || w0.mfa_required);
         try { await adminMfaStep(mustEnroll); }
         catch (mfaErr) {
             await supaClient.auth.signOut();
@@ -7000,8 +7002,8 @@ function showToast(msg, type = 'info') {
         const needsCode = !lvl || (lvl.currentLevel !== 'aal2' && lvl.nextLevel === 'aal2');   // 2FA activée mais code non saisi dans cette session
         if (needsCode) { try { await supaClient.auth.signOut(); } catch {} AdminSession.clear(); return; }
         const who = await fetchAdminIdentity();
-        // Propriétaire sans 2FA validée dans cette session : retour à la connexion (activation / code obligatoires)
-        if (who && who.is_master && (!lvl || lvl.currentLevel !== 'aal2')) { try { await supaClient.auth.signOut(); } catch {} AdminSession.clear(); return; }
+        // Compte d'administration (propriétaire, admin, assistant) sans 2FA validée dans cette session : retour à la connexion (activation / code obligatoires)
+        if (who && (who.is_master || who.is_admin || who.is_staff || who.mfa_required) && (!lvl || lvl.currentLevel !== 'aal2')) { try { await supaClient.auth.signOut(); } catch {} AdminSession.clear(); return; }
         if (!who || !(who.is_admin || who.is_staff)) return;
         currentAdmin = { email: who.email, isMaster: !!who.is_master, isStaff: !who.is_admin && !!who.is_staff };
         if (currentAdmin.isMaster) rememberMasters([who.email]);
