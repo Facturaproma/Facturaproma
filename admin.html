@@ -2754,6 +2754,33 @@ function openChangeAdminPasswordModal() {
     document.getElementById('changeAdminPasswordModal').classList.add('active');
 }
 
+// Mots de passe compromis (réserve 2 du 17/12/2026) : l'offre gratuite de Supabase n'inclut pas le contrôle HaveIBeenPwned côté serveur.
+// Contrôle côté navigateur par k-anonymat : seuls les 5 premiers caractères de l'empreinte SHA-1 partent vers api.pwnedpasswords.com,
+// jamais le mot de passe ni son empreinte complète. Si le service ne répond pas (réseau, délai de 4 s), on ne bloque pas (null).
+async function pwnedPasswordCount(pwd) {
+    try {
+        if (!pwd || !window.crypto || !crypto.subtle || typeof fetch !== 'function') return null;
+        const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(pwd));
+        const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const t = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        const res = await fetch('https://api.pwnedpasswords.com/range/' + hex.slice(0, 5), { headers: { 'Add-Padding': 'true' }, signal: ctrl ? ctrl.signal : undefined, cache: 'no-store' });
+        if (t) clearTimeout(t);
+        if (!res.ok) return null;
+        const suffix = hex.slice(5);
+        for (const line of (await res.text()).split('\n')) {
+            const [s, c] = line.trim().split(':');
+            if (s === suffix) return parseInt(c, 10) || 0;
+        }
+        return 0;
+    } catch (e) { return null; }
+}
+const PWNED_MSG = (n) => `Ce mot de passe figure dans des fuites de données publiques (${Number(n).toLocaleString('fr-FR')} fois). Choisissez-en un autre, que vous n'utilisez nulle part ailleurs.`;
+// Message en français si Supabase refuse un mot de passe faible ou compromis (offre Pro : contrôle serveur)
+function weakPasswordText(err) {
+    const m = String((err && (err.code || '')) + ' ' + (err && err.message || ''));
+    return /weak_password|pwned|known to be weak|easy to guess/i.test(m) ? 'Mot de passe trop faible ou présent dans des fuites de données connues : choisissez-en un autre.' : null;
+}
 async function submitChangeAdminPassword() {
     const current = document.getElementById('apwCurrent').value;
     const newPwd = document.getElementById('apwNew').value;
@@ -2805,6 +2832,9 @@ async function submitChangeAdminPassword() {
     btn.textContent = 'Changement...';
     
     try {
+        // Mot de passe compromis (réserve 2 du 17/12/2026) : contrôle k-anonymat HaveIBeenPwned avant tout changement
+        const pwned = await pwnedPasswordCount(newPwd);
+        if (pwned) { showErr(PWNED_MSG(pwned)); btn.disabled = false; btn.textContent = '🔑 Changer le mot de passe'; return; }
         // Ré-authentification avec le mot de passe actuel
         const { error: reErr } = await supaClient.auth.signInWithPassword({ email: currentAdmin.email, password: current, options: { captchaToken: await getCaptchaToken() } });
         if (reErr) {
@@ -2817,7 +2847,7 @@ async function submitChangeAdminPassword() {
         // La ré-authentification par mot de passe ramène la session au niveau « mot de passe seul » : redemander le code
         try { await adminMfaStep(!!(currentAdmin && currentAdmin.isMaster)); } catch (mfaErr) { showErr(mfaErr.message === 'mfa_cancel' ? 'Changement annulé : la session a été rétrogradée, reconnectez-vous.' : mfaErr.message); btn.disabled = false; btn.textContent = '🔑 Changer le mot de passe'; return; }
         const { error: updErr } = await supaClient.auth.updateUser({ password: newPwd });
-        if (updErr) throw updErr;
+        if (updErr) throw new Error(weakPasswordText(updErr) || updErr.message);
 
         showOk('Mot de passe changé avec succès !');
         showToast('Mot de passe changé ✓', 'success');
@@ -3528,6 +3558,37 @@ function doubleSubscriptionBlock(email, type) {
 }
 const isDoubleSubError = (e) => /already_subscribed/.test(String((e && e.message) || ''));
 
+// Refus sql/79 : un seul code « en attente » par client et par formule
+function codeAttenteText(err) {
+    return /CODE_DEJA_EN_ATTENTE/.test(String(err && err.message || err || '')) ? 'Un code est déjà en attente pour ce client et cette formule : annulez-le (onglet Codes) avant d\'en générer un autre.' : null;
+}
+// Mode de paiement demandé à la génération du code (virement par défaut : les demandes se règlent par virement au RIB)
+function askPaymentMode(amount) {
+    const modes = { '1': 'virement', '2': 'cmi', '3': 'cash', '4': 'cheque' };
+    const rep = prompt(`Mode de paiement des ${amount} DH reçus :\n1 = virement   2 = carte (CMI)   3 = espèces   4 = chèque`, '1');
+    if (rep === null) return null;
+    const m = modes[String(rep).trim()] || (Object.values(modes).includes(String(rep).trim().toLowerCase()) ? String(rep).trim().toLowerCase() : null);
+    if (!m) { showToast('Mode de paiement invalide : génération annulée', 'error'); return null; }
+    return m;
+}
+// Textes des refus de admin_confirm_payment (sql/32, sql/80)
+function confirmPaymentReason(cp) {
+    const r = cp && cp.reason;
+    if (r === 'montant_different') return `montant différent du prix facturé (${cp.attendu} DH) : un paiement partiel ou un autre montant n'est pas accepté`;
+    return { already_paid: 'paiement déjà encaissé', cancelled: 'paiement annulé (code révoqué)', bad_amount: 'montant invalide', bad_mode: 'mode de paiement invalide', bad_date: 'date invalide', not_found: 'paiement introuvable' }[r] || r || 'refusé';
+}
+async function confirmPaymentOfCode(codeId, mode, note) {
+    try {
+        if (!codeId) return { ok: false, message: 'code introuvable' };
+        const { data: pay, error } = await supaClient.from('admin_payments').select('id, amount, status').eq('code_id', codeId).maybeSingle();
+        if (error) throw error;
+        if (!pay) return { ok: false, message: 'aucun paiement lié au code' };
+        if (pay.status === 'paid') return { ok: true };
+        const { data: cp, error: cpErr } = await supaClient.rpc('admin_confirm_payment', { p_id: pay.id, p_amount: Number(pay.amount), p_mode: mode, p_date: new Date().toISOString().split('T')[0], p_note: note });
+        if (cpErr) throw cpErr;
+        return cp && cp.ok ? { ok: true } : { ok: false, message: confirmPaymentReason(cp) };
+    } catch (e) { return { ok: false, message: e.message || String(e) }; }
+}
 async function processRequest(requestId) {
     const r = allRequests.find(x => x.id === requestId);
     if (!r) return;
@@ -3535,13 +3596,16 @@ async function processRequest(requestId) {
     const blocked = doubleSubscriptionBlock(email, tier);
     if (blocked) { showToast(blocked, 'error'); return; }
     const warn = r.status === 'pending' ? `\n\n⚠️ Le montant et le RIB n'ont pas encore été envoyés à ce client.` : '';
-    if (!confirm(`Le paiement de ${r.final_price} DH est-il bien reçu ?\n\nGénérer le code de licence (${requestTierLabel(tier)}) pour ${email} ? La demande sera marquée « Traitée ».${warn}`)) return;
+    if (!confirm(`Le paiement de ${r.final_price} DH est-il bien reçu ?\n\nGénérer le code de licence (${requestTierLabel(tier)}) pour ${email} ? La demande sera marquée « Traitée » et le paiement enregistré comme reçu (reçu émis).${warn}`)) return;
+    // Réserve 3 du 17/12/2026 : le paiement confirmé ici est ENREGISTRÉ aussitôt (plus de licence active avec un paiement « en attente » oublié)
+    const mode = askPaymentMode(r.final_price);
+    if (!mode) return;
     
     const code = generateLicenseCode();
     
     try {
         // 1. Créer le code
-        const { error: codeErr } = await supaClient
+        const { data: codeRow, error: codeErr } = await supaClient
             .from('admin_codes')
             .insert({
                 code: code,
@@ -3549,7 +3613,9 @@ async function processRequest(requestId) {
                 client_email: email,
                 note: `Auto-généré depuis demande ${requestId.substring(0, 8)}`,
                 status: 'pending'
-            });
+            })
+            .select('id')
+            .single();
         if (codeErr) throw codeErr;
         
         // 2. Marquer la demande comme traitée
@@ -3559,8 +3625,11 @@ async function processRequest(requestId) {
             .eq('id', requestId);
         if (reqErr) throw reqErr;
         
+        // 3. Encaisser le paiement créé avec le code (sql/32), au prix facturé : reçu émis
+        const paid = await confirmPaymentOfCode(codeRow && codeRow.id, mode, `Confirmé à la génération du code (demande ${requestId.substring(0, 8)})`);
+        
         lastGeneratedCode = code;
-        showToast('Code généré ✓ : envoie-le maintenant au client', 'success');
+        showToast(paid.ok ? 'Code généré et paiement enregistré ✓ : envoie le code au client' : `Code généré, mais paiement NON enregistré (${paid.message}) : confirme-le dans Paiements`, paid.ok ? 'success' : 'error');
         openChannelModal({
             title: '🎁 Envoyer le code au client',
             sub: `Code ${code} pour ${email}`,
@@ -3570,7 +3639,7 @@ async function processRequest(requestId) {
         });
         await loadAllData();
     } catch (err) {
-        showToast(founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
+        showToast(codeAttenteText(err) || founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
         console.error(err);
     }
 }
@@ -4051,7 +4120,7 @@ async function generateCode() {
         showToast('Code généré avec succès !', 'success');
         await loadAllData();
     } catch (err) {
-        showToast(founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
+        showToast(codeAttenteText(err) || founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
         console.error(err);
     }
 }
@@ -4195,7 +4264,7 @@ async function savePayment() {
         if (pend && confirm(`Un paiement en attente existe pour ${email} (${type}, ${parseFloat(pend.amount)} DH, lié à un code).\n\nOK = l'encaisser avec ces valeurs (recommandé, évite un doublon).\nAnnuler = enregistrer un paiement séparé.`)) {
             const { data: cp, error: cpErr } = await supaClient.rpc('admin_confirm_payment', { p_id: pend.id, p_amount: amount, p_mode: mode, p_date: date, p_note: note || null });
             if (cpErr) throw cpErr;
-            if (!cp || !cp.ok) throw new Error((cp && cp.reason) || 'refusé');
+            if (!cp || !cp.ok) throw new Error(confirmPaymentReason(cp));
             closeModal('paymentModal');
             showToast('Paiement en attente encaissé !', 'success');
             await loadAllData();
@@ -4290,7 +4359,7 @@ async function activateLicense() {
         showToast('Code généré ! Envoie-le au client.', 'success');
         await loadAllData();
     } catch (err) {
-        showToast(founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
+        showToast(codeAttenteText(err) || founderErrorText(err) || (isDoubleSubError(err) ? 'Ce client a déjà un abonnement actif : seule une formule plus longue est possible.' : 'Erreur: ' + err.message), 'error');
     }
 }
 
@@ -6404,7 +6473,7 @@ async function markAsPaid(codeId, email, tier, amount) {
                 p_date: new Date().toISOString().split('T')[0], p_note: `Code activé : ${codeId.substring(0, 8)}`
             });
             if (cpErr) throw cpErr;
-            if (!cp || !cp.ok) throw new Error({ already_paid: 'paiement déjà encaissé', cancelled: 'paiement annulé (code révoqué)', bad_amount: 'montant invalide' }[cp && cp.reason] || (cp && cp.reason) || 'refusé');
+            if (!cp || !cp.ok) throw new Error(confirmPaymentReason(cp));
             paymentDbId = linked.id;
         } else {
             const { data: paymentData, error: payError } = await supaClient
