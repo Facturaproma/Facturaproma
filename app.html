@@ -6859,12 +6859,41 @@ async function loadContactInfo() {
 }
 document.addEventListener('DOMContentLoaded', renderContactNotice);
 
+// Mots de passe compromis (réserve 2 du 17/12/2026) : l'offre gratuite de Supabase n'inclut pas le contrôle HaveIBeenPwned côté serveur.
+// Contrôle côté navigateur par k-anonymat : seuls les 5 premiers caractères de l'empreinte SHA-1 partent vers api.pwnedpasswords.com,
+// jamais le mot de passe ni son empreinte complète. Si le service ne répond pas (réseau, délai de 4 s), on ne bloque pas (null).
+async function pwnedPasswordCount(pwd) {
+    try {
+        if (!pwd || !window.crypto || !crypto.subtle || typeof fetch !== 'function') return null;
+        const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(pwd));
+        const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const t = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+        const res = await fetch('https://api.pwnedpasswords.com/range/' + hex.slice(0, 5), { headers: { 'Add-Padding': 'true' }, signal: ctrl ? ctrl.signal : undefined, cache: 'no-store' });
+        if (t) clearTimeout(t);
+        if (!res.ok) return null;
+        const suffix = hex.slice(5);
+        for (const line of (await res.text()).split('\n')) {
+            const [s, c] = line.trim().split(':');
+            if (s === suffix) return parseInt(c, 10) || 0;
+        }
+        return 0;
+    } catch (e) { return null; }
+}
+const PWNED_MSG = (n) => `Ce mot de passe figure dans des fuites de données publiques (${Number(n).toLocaleString('fr-FR')} fois). Choisissez-en un autre, que vous n'utilisez nulle part ailleurs.`;
+// Message en français si Supabase refuse un mot de passe faible ou compromis (offre Pro : contrôle serveur)
+function weakPasswordText(err) {
+    const m = String((err && (err.code || '')) + ' ' + (err && err.message || ''));
+    return /weak_password|pwned|known to be weak|easy to guess/i.test(m) ? 'Mot de passe trop faible ou présent dans des fuites de données connues : choisissez-en un autre.' : null;
+}
 // Changement de mot de passe avec double authentification : Supabase refuse updateUser tant que la session n'est pas « aal2 ».
 // 1re tentative sans code ; si le serveur exige aal2 → { needCode:true } (l'écran affiche le champ code) ; avec le code → challengeAndVerify puis nouvelle tentative.
 async function updatePasswordWithMfa(pwd, code) {
     if (!ensureSupabase()) return { ok: false, message: 'Service indisponible, réessayez' };
+    if (!code) { const n = await pwnedPasswordCount(pwd); if (n) return { ok: false, message: PWNED_MSG(n) }; }
     let r = await supaClient.auth.updateUser({ password: pwd });
     if (!r.error) return { ok: true };
+    if (weakPasswordText(r.error)) return { ok: false, message: weakPasswordText(r.error) };
     if (!/aal2/i.test(r.error.message || '')) return { ok: false, message: r.error.message };
     const clean = String(code || '').replace(/\s/g, '');
     if (!clean) return { needCode: true };
@@ -6875,7 +6904,7 @@ async function updatePasswordWithMfa(pwd, code) {
     const v = await supaClient.auth.mfa.challengeAndVerify({ factorId: f.id, code: clean });
     if (v.error) return { needCode: true, message: 'Code de double authentification incorrect ou expiré' };
     r = await supaClient.auth.updateUser({ password: pwd });
-    return r.error ? { ok: false, message: r.error.message } : { ok: true };
+    return r.error ? { ok: false, message: weakPasswordText(r.error) || r.error.message } : { ok: true };
 }
 // ============================================
 // RÉINITIALISATION DE MOT DE PASSE (lien reçu par e-mail)
@@ -7145,6 +7174,8 @@ const Auth = {
         
         if (USE_SUPABASE) {
             if (!ensureSupabase()) throw new Error('Service indisponible. Vérifiez votre connexion.');
+            const pwned = await pwnedPasswordCount(password);
+            if (pwned) throw new Error(PWNED_MSG(pwned));
             const captchaToken = await getCaptchaToken();
             const { data, error } = await supaClient.auth.signUp({ 
                 email, 
@@ -7156,6 +7187,7 @@ const Auth = {
                 if (error.message.includes('already registered')) {
                     throw new Error('Cet email est déjà utilisé');
                 }
+                if (weakPasswordText(error)) throw new Error(weakPasswordText(error));
                 throw new Error(error.message);
             }
             // Adresse déjà inscrite : Supabase ne renvoie pas d'erreur (anti-énumération) mais un utilisateur sans identité
