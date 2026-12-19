@@ -4279,7 +4279,7 @@ const REFUND_REASONS = { motif_obligatoire: 'motif obligatoire', deja_rembourse:
 async function refundLicensePayment(payId, label) {
     const motif = prompt(`Rembourser ${label} ?\n\nUn AVOIR du montant total sera émis (il annule la facture, qui reste numérotée), le paiement passera « remboursé » et la licence liée sera suspendue.\n\nMotif du remboursement (obligatoire) :`, '');
     if (motif === null) return null;
-    const { data, error } = await supaClient.rpc('admin_refund_license', { p_payment: payId, p_motif: motif });
+    const { data, error } = await supaClient.rpc('admin_refund_license', { p_payment_id: payId, p_motif: motif });
     if (error) throw error;
     if (!data || !data.ok) throw new Error(REFUND_REASONS[data && data.reason] || (data && data.reason) || 'refusé');
     return data;
@@ -5554,7 +5554,7 @@ async function generateFpDocPDF(doc, downloadDirectly = true) {
 async function markFpDelivered(doc, via) {
     if (!doc || doc.docType === 'receipt' || doc.delivered_at || doc.status === 'void') return;
     try {
-        const { data, error } = await supaClient.rpc('admin_doc_mark_delivered', { p_doc: doc.id, p_via: via });
+        const { data, error } = await supaClient.rpc('admin_doc_mark_delivered', { p_document: doc.id, p_via: via });
         if (error) throw error;
         if (data && data.ok) { doc.delivered_at = data.delivered_at || new Date().toISOString(); doc.delivered_via = via; renderFpDocuments(); }
     } catch (e) { showToast('Délivrance non enregistrée : ' + (e.message || e), 'error'); }
