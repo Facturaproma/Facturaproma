@@ -6614,7 +6614,7 @@ async function markAsPaid(codeId, email, tier, amount) {
 }
 
 async function cancelCode(codeId) {
-    if (!confirm('Annuler définitivement ce code ?\n\nLe client ne pourra plus l\'activer. À utiliser si vous êtes sûr que le client ne paiera pas.')) {
+    if (!confirm('Annuler définitivement ce code ?\n\nLe client ne pourra plus l\'activer. À utiliser si vous êtes sûr que le client ne paiera pas.\n\nFacture non délivrée : elle sera marquée « annulée » (numéro conservé). Facture déjà délivrée au client : un AVOIR sera émis automatiquement.')) {
         return;
     }
     
