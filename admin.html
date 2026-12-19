@@ -4031,7 +4031,7 @@ async function revokeLicense(codeId) {
         const paidPay = (allPayments || []).find(p => p.code_id === codeId && (!p.status || p.status === 'paid'));
         let refunded = null;
         if (paidPay && confirm(`Ce code a été encaissé (${parseFloat(paidPay.amount)} DH).\n\nOK = le client est remboursé : émettre un AVOIR.\nAnnuler = révoquer SANS remboursement (la facture et le reçu restent valables).`)) {
-            refunded = await refundLicensePayment(paidPay.id, `${parseFloat(paidPay.amount)} DH de ${paidPay.client_email}`);
+            refunded = await refundLicensePayment(paidPay.id, parseFloat(paidPay.amount), paidPay.client_email);
             if (!refunded) return;
         }
         const { error } = await supaClient
@@ -4276,8 +4276,8 @@ const pg_payments = fpPaginate('payments', allPayments, fpSig(allPayments, ''), 
 
 // Remboursement d'une licence encaissée (sql/81) : avoir AVL du montant total + paiement « remboursé » + licence suspendue, en une opération.
 const REFUND_REASONS = { motif_obligatoire: 'motif obligatoire', deja_rembourse: 'déjà remboursé', non_encaisse: 'paiement non encaissé', facture_introuvable: 'facture introuvable', not_found: 'paiement introuvable' };
-async function refundLicensePayment(payId, label) {
-    const motif = prompt(`Rembourser ${label} ?\n\nUn AVOIR du montant total sera émis (il annule la facture, qui reste numérotée), le paiement passera « remboursé » et la licence liée sera suspendue.\n\nMotif du remboursement (obligatoire) :`, '');
+async function refundLicensePayment(payId, amount, email) {
+    const motif = prompt(`Rembourser ${amount} DH de ${email} ?\n\nUn AVOIR du montant total sera émis (il annule la facture, qui reste numérotée), le paiement passera « remboursé » et la licence liée sera suspendue.\n\nMotif du remboursement (obligatoire) :`, '');
     if (motif === null) return null;
     const { data, error } = await supaClient.rpc('admin_refund_license', { p_payment_id: payId, p_motif: motif });
     if (error) throw error;
@@ -4288,7 +4288,7 @@ async function refundPayment(payId) {
     const p = (allPayments || []).find(x => x.id === payId);
     if (!p) return showToast('Paiement introuvable', 'error');
     try {
-        const r = await refundLicensePayment(payId, `${parseFloat(p.amount)} DH de ${p.client_email}`);
+        const r = await refundLicensePayment(payId, parseFloat(p.amount), p.client_email);
         if (!r) return;
         showToast(`Avoir ${r.avoir} émis ✓${r.licence_suspendue ? ' — licence suspendue' : ''}`, 'success');
         await loadAllData();
