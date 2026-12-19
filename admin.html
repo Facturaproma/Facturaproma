@@ -499,6 +499,17 @@
             grid-template-columns: 1fr 1fr;
             gap: 12px;
         }
+        /* Paiements encaissés sans code : fiches lisibles sur téléphone */
+        .unl-list { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:10px; padding:0 16px 16px; }
+        .unl-item { border:1px solid var(--line, #e5e7eb); border-radius:10px; padding:10px 12px; background:var(--card, #fff); min-width:0; }
+        .unl-top { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+        .unl-amount { font-size:16px; }
+        .unl-client { margin:4px 0 6px; font-size:13px; word-break:break-all; }
+        .unl-mute { font-size:12px; color:var(--ink-mute); }
+        .unl-tag { display:inline-block; font-size:12px; padding:2px 8px; border-radius:999px; margin-bottom:6px; }
+        .unl-ok { background:#e7f6ec; color:#17643a; } .unl-warn { background:#fff4e0; color:#8a5a00; } .unl-bad { background:#fdecec; color:#a32020; }
+        .unl-codes code { font-size:12px; word-break:break-all; }
+        .unl-codes details { margin-top:4px; font-size:12px; } .unl-codes summary { cursor:pointer; color:var(--ink-mute); }
         @media (max-width: 700px) {
             .form-row { grid-template-columns: 1fr; }
         }
@@ -614,7 +625,7 @@
     .fp-order-right { text-align:right; }
     .fp-order-amount { font-weight:700; font-size:16px; white-space:nowrap; }
     .fp-st { display:inline-block; font-size:11px; font-weight:600; padding:2px 8px; border-radius:99px; margin-top:4px; }
-    .fp-st-paid { background:#dcfce7; color:#166534; } .fp-st-issued { background:#fef3c7; color:#92400e; } .fp-st-void { background:#fee2e2; color:#991b1b; }
+    .fp-st-paid { background:#dcfce7; color:#166534; } .fp-st-issued { background:#fef3c7; color:#92400e; } .fp-st-void { background:#fee2e2; color:#991b1b; } .fp-st-credited { background:#ede9fe; color:#5b21b6; }
     .fp-order-docs { margin-top:10px; display:grid; gap:6px; }
     .fp-docline { display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:8px; background:rgba(127,127,127,.08); }
     .fp-docline.fp-pending { opacity:.6; font-style:italic; }
@@ -1138,10 +1149,7 @@
             <div class="card staff-hide" id="unlinkedPaymentsCard" style="margin-bottom:16px; display:none; border-left:4px solid var(--warning);">
                 <div class="card-header"><h2>🔗 Paiements encaissés sans code (à rattacher)</h2></div>
                 <div style="padding:0 16px 12px; font-size:13px; color:var(--ink-mute);">Saisis à la main, sans code de licence lié. Vérifie qu'un code existe pour ce client (ou crée-le) : ce contrôle évite les encaissements « orphelins ».</div>
-                <div style="overflow-x:auto;"><table>
-                    <thead><tr><th>Date</th><th>Client</th><th>Montant</th><th>Type</th><th>Code du client</th></tr></thead>
-                    <tbody id="unlinkedPaymentsTable"></tbody>
-                </table></div>
+                <div id="unlinkedPaymentsTable" class="unl-list"></div>
             </div>
 
             <div class="card">
@@ -1736,6 +1744,7 @@
                         <option value="issued">⏳ À régler</option>
                         <option value="paid">✅ Soldées</option>
                         <option value="void">🚫 Annulées</option>
+                        <option value="credited">↩️ Avoir émis</option>
                     </select>
                     <input type="search" id="fpDocFilterSearch" placeholder="🔍 Client, numéro, code…" oninput="fpDocSearchDebounced()">
                     <button class="btn btn-primary btn-sm" onclick="exportFpDocuments()">📥 Exporter CSV</button>
@@ -4018,13 +4027,20 @@ async function revokeLicense(codeId) {
     if (!confirm(msg)) return;
     
     try {
+        // Code encaissé : remboursement → avoir (la licence est suspendue par la même opération) ; sinon révocation sans remboursement
+        const paidPay = (allPayments || []).find(p => p.code_id === codeId && (!p.status || p.status === 'paid'));
+        let refunded = null;
+        if (paidPay && confirm(`Ce code a été encaissé (${parseFloat(paidPay.amount)} DH).\n\nOK = le client est remboursé : émettre un AVOIR.\nAnnuler = révoquer SANS remboursement (la facture et le reçu restent valables).`)) {
+            refunded = await refundLicensePayment(paidPay.id, `${parseFloat(paidPay.amount)} DH de ${paidPay.client_email}`);
+            if (!refunded) return;
+        }
         const { error } = await supaClient
             .from('admin_codes')
             .update({ status: 'revoked' })
             .eq('id', codeId);
         if (error) throw error;
 
-        if (acct) {
+        if (acct && !(refunded && refunded.licence_suspendue)) {
             const { data, error: sErr } = await supaClient.rpc('admin_set_license', {
                 p_user: acct.user_id, p_type: null, p_days: null, p_status: 'suspended',
                 p_note: 'Code révoqué : ' + (code.code || '')
@@ -4032,7 +4048,7 @@ async function revokeLicense(codeId) {
             if (sErr || !data || !data.ok) throw new Error((sErr && sErr.message) || 'suspension refusée');
         }
         
-        showToast(acct ? 'Code révoqué et compte suspendu' : 'Code révoqué', 'success');
+        showToast((refunded ? `Avoir ${refunded.avoir} émis · ` : '') + (acct ? 'Code révoqué et compte suspendu' : 'Code révoqué'), 'success');
         await loadAllData();
     } catch (err) {
         showToast('Erreur: ' + err.message, 'error');
@@ -4186,15 +4202,28 @@ function renderUnlinkedPayments() {
     if (!card || !tb) return;
     const list = (allPayments || []).filter(p => !p.code_id && (p.status === 'paid' || !p.status));
     card.style.display = list.length && !isStaffMode() ? '' : 'none';
+    // Affichage en fiches (lisible sur téléphone) : un paiement par fiche ; les codes du client sont résumés
+    // (code de la même formule en priorité, puis le plus récent) au lieu d'une colonne étroite listant tous les codes.
     tb.innerHTML = list.map(p => {
-        const codes = (allCodes || []).filter(c => String(c.client_email || '').toLowerCase() === String(p.client_email).toLowerCase() && c.status !== 'revoked');
-        return `<tr>
-            <td>${formatDate(p.payment_date)}</td>
-            <td><strong>${esc(p.client_email)}</strong></td>
-            <td>${parseFloat(p.amount).toLocaleString('fr-FR')} DH</td>
-            <td><span class="badge badge-trial">${esc(p.type)}</span></td>
-            <td>${codes.length ? codes.map(c => `<code style="font-size:11px;">${esc(c.code)}</code> <span style="font-size:11px;color:var(--ink-mute);">${esc(c.status)}</span>`).join('<br>') : '<span style="color:var(--danger);font-size:12px;">aucun code</span>'}</td>
-        </tr>`;
+        const mail = String(p.client_email || '').toLowerCase();
+        const codes = (allCodes || []).filter(c => String(c.client_email || '').toLowerCase() === mail && c.status !== 'revoked')
+            .sort((x, y) => (x.type === p.type ? 0 : 1) - (y.type === p.type ? 0 : 1) || String(y.created_at || '').localeCompare(String(x.created_at || '')));
+        const same = codes.filter(c => c.type === p.type);
+        const best = codes[0];
+        const nUsed = codes.filter(c => c.status === 'used').length, nPend = codes.filter(c => c.status === 'pending').length;
+        const verdict = !codes.length
+            ? '<span class="unl-tag unl-bad">⚠ aucun code pour ce client</span>'
+            : same.length ? '<span class="unl-tag unl-ok">✓ code de la même formule trouvé</span>' : '<span class="unl-tag unl-warn">code d\'une autre formule seulement</span>';
+        const detail = codes.length
+            ? `<div class="unl-codes"><code>${esc(best.code)}</code> <span class="unl-mute">${esc(best.type)} · ${esc(best.status === 'used' ? 'utilisé' : best.status === 'pending' ? 'en attente' : best.status)}</span>`
+              + (codes.length > 1 ? `<details><summary>${codes.length} codes : ${nUsed} utilisé${nUsed > 1 ? 's' : ''}${nPend ? `, ${nPend} en attente` : ''}</summary>${codes.slice(1).map(c => `<div><code>${esc(c.code)}</code> <span class="unl-mute">${esc(c.type)} · ${esc(c.status === 'used' ? 'utilisé' : c.status === 'pending' ? 'en attente' : c.status)}</span></div>`).join('')}</details>` : '')
+              + '</div>'
+            : '';
+        return `<div class="unl-item">
+            <div class="unl-top"><strong class="unl-amount">${parseFloat(p.amount).toLocaleString('fr-FR')} DH</strong><span class="badge badge-trial">${esc(p.type)}</span><span class="unl-mute">${formatDate(p.payment_date)}</span></div>
+            <div class="unl-client">${esc(p.client_email)}</div>
+            ${verdict}${detail}
+        </div>`;
     }).join('');
 }
 
@@ -4240,9 +4269,30 @@ const pg_payments = fpPaginate('payments', allPayments, fpSig(allPayments, ''), 
             <td>${fpDocBtns(p.id)}<div style="margin-top:4px;">${isStaffMode()
                 ? ((p.entered_by || '').toLowerCase() === (currentAdmin.email || '').toLowerCase() && Date.now() - new Date(p.created_at).getTime() < 86400000
                     ? `<button class="btn btn-secondary btn-sm" onclick="cancelMyPayment(${jsArg(p.id)})" title="Annuler ma saisie">↩️ Annuler</button>` : '')
-                : `<button class="btn btn-secondary btn-sm" onclick="deletePayment(${jsArg(p.id)})">🗑️</button>`}</div></td>
+                : `<button class="btn btn-secondary btn-sm" onclick="refundPayment(${jsArg(p.id)})" title="Rembourser : émet un avoir et suspend la licence">↩️ Rembourser</button>`}</div></td>
         </tr>
     `).join('');
+}
+
+// Remboursement d'une licence encaissée (sql/81) : avoir AVL du montant total + paiement « remboursé » + licence suspendue, en une opération.
+const REFUND_REASONS = { motif_obligatoire: 'motif obligatoire', deja_rembourse: 'déjà remboursé', non_encaisse: 'paiement non encaissé', facture_introuvable: 'facture introuvable', not_found: 'paiement introuvable' };
+async function refundLicensePayment(payId, label) {
+    const motif = prompt(`Rembourser ${label} ?\n\nUn AVOIR du montant total sera émis (il annule la facture, qui reste numérotée), le paiement passera « remboursé » et la licence liée sera suspendue.\n\nMotif du remboursement (obligatoire) :`, '');
+    if (motif === null) return null;
+    const { data, error } = await supaClient.rpc('admin_refund_license', { p_payment: payId, p_motif: motif });
+    if (error) throw error;
+    if (!data || !data.ok) throw new Error(REFUND_REASONS[data && data.reason] || (data && data.reason) || 'refusé');
+    return data;
+}
+async function refundPayment(payId) {
+    const p = (allPayments || []).find(x => x.id === payId);
+    if (!p) return showToast('Paiement introuvable', 'error');
+    try {
+        const r = await refundLicensePayment(payId, `${parseFloat(p.amount)} DH de ${p.client_email}`);
+        if (!r) return;
+        showToast(`Avoir ${r.avoir} émis ✓${r.licence_suspendue ? ' — licence suspendue' : ''}`, 'success');
+        await loadAllData();
+    } catch (err) { showToast('Remboursement refusé : ' + err.message, 'error'); }
 }
 
 async function savePayment() {
@@ -5075,8 +5125,9 @@ async function loadFpDocuments() {
         const { data, error } = await supaClient.from('admin_documents').select('*').order('issued_at', { ascending: false }).limit(2000);
         if (error) throw error;
         const rows = data || [];
-        const receiptByPay = {};
+        const receiptByPay = {}, byId = {};
         rows.filter(d => d.doc_type === 'receipt' && d.payment_id).forEach(d => { receiptByPay[d.payment_id] = d; });
+        rows.forEach(d => { byId[d.id] = d; });
         fpDocuments = rows.map(d => {
             const ttc = parseFloat(d.total_ttc) || 0;
             const rate = (d.tva_rate !== null && d.tva_rate !== undefined) ? parseFloat(d.tva_rate) : (cfg.tvaRate ?? 20);
@@ -5088,7 +5139,9 @@ async function loadFpDocuments() {
                 payment_db_id: d.payment_id, payment_id: d.code || '', payment_number: rc ? rc.number : '',
                 group_id: d.payment_id || d.id, status: d.status === 'void' ? 'void' : (rc ? 'reconciled' : 'issued'),
                 void_note: d.void_note || '', code: d.code || '', payment_mode: d.payment_mode || (rc && rc.payment_mode) || '',
-                payment_date: d.payment_date || (rc && rc.payment_date) || '', created_at: d.issued_at, rc_amount: rc ? parseFloat(rc.total_ttc) : null
+                payment_date: d.payment_date || (rc && rc.payment_date) || '', created_at: d.issued_at, rc_amount: rc ? parseFloat(rc.total_ttc) : null,
+                delivered_at: d.delivered_at || null, delivered_via: d.delivered_via || '', motif: d.motif || '',
+                ref_number: d.ref_id && byId[d.ref_id] ? byId[d.ref_id].number : ''
             };
         });
     } catch (err) {
@@ -5109,14 +5162,15 @@ function fpGroupDocs(docs) {
     for (const d of docs) {
         const key = d.payment_db_id || d.group_id || ('doc:' + d.id);
         let g = map.get(key);
-        if (!g) { g = { key, invoice: null, receipt: null, latest: 0 }; map.set(key, g); }
-        if (d.docType === 'receipt') g.receipt = d; else g.invoice = d;
+        if (!g) { g = { key, invoice: null, receipt: null, credit: null, latest: 0 }; map.set(key, g); }
+        if (d.docType === 'receipt') g.receipt = d; else if (d.docType === 'credit') g.credit = d; else g.invoice = d;
         g.latest = Math.max(g.latest, new Date(d.created_at).getTime() || 0);
     }
     return [...map.values()].sort((x, y) => y.latest - x.latest);
 }
 function fpOrderStatus(g) {
-    const ref = g.invoice || g.receipt;
+    if (g.credit) return 'credited';   // avoir émis (sql/81) : commande annulée ou remboursée après délivrance
+    const ref = g.invoice || g.receipt || g.credit;
     if ((g.invoice && g.invoice.status === 'void') || (!g.invoice && ref.status === 'void')) return 'void';
     return g.receipt ? 'paid' : 'issued';
 }
@@ -5126,7 +5180,7 @@ function renderFpDocuments() {
     const search = (document.getElementById('fpDocFilterSearch')?.value || '').trim().toLowerCase();
 
     // Stats (sur l'ensemble des documents)
-    const totalAmount = fpDocuments.reduce((s, d) => s + (d.totalTTC || 0), 0);
+    const totalAmount = fpDocuments.filter(d => d.docType !== 'credit').reduce((s, d) => s + (d.totalTTC || 0), 0);
     const receipts = fpDocuments.filter(d => d.docType === 'receipt');
     const invoices = fpDocuments.filter(d => d.docType === 'invoice');
     const totalTva = invoices.reduce((s, d) => s + (d.tva || 0), 0);
@@ -5141,7 +5195,7 @@ function renderFpDocuments() {
     let groups = fpGroupDocs(fpDocuments);
     if (filter !== 'all') groups = groups.filter(g => fpOrderStatus(g) === filter);
     if (search) {
-        groups = groups.filter(g => [g.invoice, g.receipt].some(d => d && [d.number, d.client_email, d.client_name, d.code, d.payment_id].some(v => (v || '').toLowerCase().includes(search))));
+        groups = groups.filter(g => [g.invoice, g.receipt, g.credit].some(d => d && [d.number, d.client_email, d.client_name, d.code, d.payment_id].some(v => (v || '').toLowerCase().includes(search))));
     }
 
     const host = document.getElementById('fpDocsTable');
@@ -5154,15 +5208,16 @@ function renderFpDocuments() {
     fpHost(host, pg.html);
 
     const tierLabels = { ...planLabelMap(), lifetime: '🎁 À vie', monthly: '⭐ Mensuel', annual: '🏆 Annuel', business: '👔 Business' };
-    const stLabel = { paid: '✅ Soldée', issued: '⏳ À régler', void: '🚫 Annulée' };
+    const stLabel = { paid: '✅ Soldée', issued: '⏳ À régler', void: '🚫 Annulée', credited: '↩️ Avoir émis' };
+    const deliv = (d) => d && d.docType !== 'receipt' ? (d.delivered_at ? ` · <span title="Délivrée au client (${esc(d.delivered_via)})">📨 délivrée le ${formatDate(d.delivered_at)}</span>` : ' · <span style="color:var(--ink-mute);">non délivrée</span>') : '';
     const line = (d, icon, label) => d
-        ? `<div class="fp-docline"><div class="fp-docline-main"><span>${icon} ${label}</span><code>${esc(d.number || '—')}</code><small>${formatDate(d.created_at)}${d.payment_mode ? ' · ' + esc(d.payment_mode) : ''}</small></div>
+        ? `<div class="fp-docline"><div class="fp-docline-main"><span>${icon} ${label}</span><code>${esc(d.number || '—')}</code><small>${formatDate(d.created_at)}${d.payment_mode ? ' · ' + esc(d.payment_mode) : ''}${deliv(d)}</small></div>
             <button class="btn btn-secondary btn-sm" onclick="downloadFpDoc(${jsArg(d.id)})" title="Télécharger le PDF">📥</button>
             <button class="btn btn-secondary btn-sm" onclick="sendFpDoc(${jsArg(d.id)})" title="Envoyer">📱</button></div>`
         : `<div class="fp-docline fp-pending"><div class="fp-docline-main"><span>${icon} ${label}</span><small>en attente de paiement</small></div></div>`;
 
     host.innerHTML = pg.items.map(g => {
-        const ref = g.invoice || g.receipt;
+        const ref = g.invoice || g.receipt || g.credit;
         const st = fpOrderStatus(g);
         const tier = tierLabels[ref.tier] || ref.tier || '';
         return `<div class="fp-order fp-${st}">
@@ -5170,7 +5225,7 @@ function renderFpDocuments() {
                 <div class="fp-order-client">${esc(ref.client_email || '—')}${ref.client_name ? `<div class="fp-order-meta">${esc(ref.client_name)}</div>` : ''}<div class="fp-order-meta">${esc(tier)}${ref.code ? ' · ' + esc(ref.code) : ''}</div></div>
                 <div class="fp-order-right"><div class="fp-order-amount">${formatCurrency(ref.totalTTC || 0)}</div><span class="fp-st fp-st-${st}">${stLabel[st]}</span></div>
             </div>
-            <div class="fp-order-docs">${line(g.invoice, '📋', 'Facture')}${st === 'void' && !g.receipt ? '' : line(g.receipt, '📄', 'Reçu')}</div>
+            <div class="fp-order-docs">${line(g.invoice, '📋', 'Facture')}${(st === 'void' || st === 'credited') && !g.receipt ? '' : line(g.receipt, '📄', 'Reçu')}${g.credit ? line(g.credit, '↩️', 'Avoir') + (g.credit.motif ? `<div class="fp-order-meta" style="padding:0 8px 6px;">${esc(g.credit.motif)}</div>` : '') : ''}</div>
         </div>`;
     }).join('');
 }
@@ -5210,7 +5265,8 @@ async function generateFpDocPDF(doc, downloadDirectly = true) {
     };
     
     const isInvoice = doc.docType === 'invoice';
-    const docTitle = isInvoice ? 'FACTURE' : 'REÇU';
+    const isCredit = doc.docType === 'credit';   // avoir de licence (sql/81)
+    const docTitle = isInvoice ? 'FACTURE' : isCredit ? 'AVOIR' : 'REÇU';
     
     // === EN-TÊTE (fond blanc : le logo, quelles que soient ses couleurs, reste lisible) ===
     const M = 15, R = 195, W = 180;
@@ -5262,7 +5318,7 @@ async function generateFpDocPDF(doc, downloadDirectly = true) {
     pdf.roundedRect(M + bw + gap, yPos, bw, bh, 2, 2, 'F');
     const label = (t, x) => { pdf.setTextColor(...accentColor); pdf.setFontSize(7.5); pdf.setFont('helvetica', 'bold'); pdf.text(t, x, yPos + 7); };
     label('ÉMETTEUR', M + 5);
-    label(isInvoice ? 'FACTURÉ À' : 'REÇU DE', M + bw + gap + 5);
+    label(isInvoice ? 'FACTURÉ À' : isCredit ? 'AVOIR AU PROFIT DE' : 'REÇU DE', M + bw + gap + 5);
     // Émetteur
     pdf.setTextColor(...primaryColor); pdf.setFontSize(10); pdf.setFont('helvetica', 'bold');
     pdf.text(pdf.splitTextToSize(cfg.name || '', bw - 10)[0] || '', M + 5, yPos + 13);
@@ -5397,8 +5453,21 @@ async function generateFpDocPDF(doc, downloadDirectly = true) {
     pdf.text(fmt(totalTTC), 191, yPos + 1, { align: 'right' });
     yPos += 18;
     
+    // === MENTION D'ANNULATION (avoir) : référence exacte de la facture initiale et mention expresse de son annulation ===
+    if (isCredit) {
+        pdf.setFillColor(150, 40, 40);
+        pdf.roundedRect(15, yPos, 180, 16, 2, 2, 'F');
+        pdf.setTextColor(255, 255, 255);
+        pdf.setFontSize(10);
+        pdf.setFont('helvetica', 'bold');
+        pdf.text(`AVOIR ANNULANT LA FACTURE ${doc.ref_number || ''}`, 105, yPos + 6.5, { align: 'center' });
+        pdf.setFontSize(8);
+        pdf.setFont('helvetica', 'normal');
+        pdf.text(pdf.splitTextToSize(doc.motif || '', 170).slice(0, 2), 105, yPos + 11.5, { align: 'center' });
+        yPos += 22;
+    }
     // === MENTION PAIEMENT (pour reçu uniquement) ===
-    if (!isInvoice) {
+    if (!isInvoice && !isCredit) {
         pdf.setFillColor(46, 125, 91);
         pdf.roundedRect(15, yPos, 180, 14, 2, 2, 'F');
         pdf.setTextColor(255, 255, 255);
@@ -5481,18 +5550,32 @@ async function generateFpDocPDF(doc, downloadDirectly = true) {
 }
 
 // === ACTIONS DOCUMENTS ===
+// Délivrance au client (sql/81) : une facture délivrée ne s'annule plus que par un avoir. Notée à l'envoi, ou au téléchargement si le PDF est remis au client.
+async function markFpDelivered(doc, via) {
+    if (!doc || doc.docType === 'receipt' || doc.delivered_at || doc.status === 'void') return;
+    try {
+        const { data, error } = await supaClient.rpc('admin_doc_mark_delivered', { p_doc: doc.id, p_via: via });
+        if (error) throw error;
+        if (data && data.ok) { doc.delivered_at = data.delivered_at || new Date().toISOString(); doc.delivered_via = via; renderFpDocuments(); }
+    } catch (e) { showToast('Délivrance non enregistrée : ' + (e.message || e), 'error'); }
+}
+
 async function downloadFpDoc(docId) {
     const doc = fpDocuments.find(d => d.id === docId);
     if (!doc) return showToast('Document introuvable', 'error');
     await generateFpDocPDF(doc, true);
     showToast('PDF téléchargé ✓', 'success');
+    if (doc.docType !== 'receipt' && !doc.delivered_at && doc.status !== 'void'
+        && confirm(`Ce PDF (${doc.number}) est-il remis au client ?\n\nOK = noter la facture comme DÉLIVRÉE (elle ne pourra plus être annulée que par un avoir).\nAnnuler = copie pour vos archives seulement.`)) {
+        await markFpDelivered(doc, 'telechargement');
+    }
 }
 
 async function sendFpDoc(docId) {
     const doc = fpDocuments.find(d => d.id === docId);
     if (!doc) return showToast('Document introuvable', 'error');
     
-    const docTypeLabel = doc.docType === 'invoice' ? 'facture' : 'reçu';
+    const docTypeLabel = doc.docType === 'invoice' ? 'facture' : doc.docType === 'credit' ? 'avoir' : 'reçu';
     const tierLabels = { ...planLabelMap(), lifetime: 'À vie', monthly: 'Mensuel', annual: 'Annuel', business: 'Business' };
     
     const msg = `Bonjour ${esc(doc.client_name || '')} 🇲🇦,\n\n` +
@@ -5512,10 +5595,11 @@ async function sendFpDoc(docId) {
         window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
         showToast('PDF téléchargé. Joignez-le au message WhatsApp.', 'success');
     }, 500);
+    await markFpDelivered(doc, 'whatsapp');
 }
 
 function deleteFpDoc() {
-    showToast('Un document émis ne se supprime pas (numérotation légale). Une commande annulée marque sa facture « annulée ».', 'error');
+    showToast('Un document émis ne se supprime pas (numérotation légale). Facture non délivrée : la commande annulée la marque « annulée ». Facture délivrée ou encaissée : un avoir est émis.', 'error');
 }
 
 // === CRÉATION AUTOMATIQUE D'UN DOC LORS DU PAIEMENT ===
