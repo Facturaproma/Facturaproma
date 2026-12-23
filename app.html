@@ -18335,7 +18335,7 @@ async function generatePDF(id, type, opts) {
 
     // === MENTIONS (inchangées : à faire valider par un comptable) ===
     const hasTva = (doc_data.totalTVA || 0) > 0;
-    if (company.status === 'ae' && !hasTva) y = pdfNoteBox(pdf, y, 'TVA non applicable - Article 6 du CGI (Statut Auto-Entrepreneur)');
+    if (company.status === 'ae' && !hasTva) y = pdfNoteBox(pdf, y, 'TVA non applicable – statut auto-entrepreneur');
     else if (company.status === 'ae' && hasTva) y = pdfNoteBox(pdf, y, 'Attention : TVA appliquée. Vérifiez votre statut fiscal.', { color: [150, 80, 10] });
 
     // === RÉGIME TVA choisi par le client (motif, attestation) ===

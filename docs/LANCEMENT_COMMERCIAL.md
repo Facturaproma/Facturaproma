@@ -11,7 +11,7 @@
 | Domaine et e-mail de support | `facturapro.ma` / `hello@` non confirmés comme existants | Réserver le domaine, créer la boîte, ou remplacer l'adresse |
 | Coordonnées commerciales | Aucune ligne dans `admin_settings` en production | Admin → Réglages : WhatsApp, e-mail de contact |
 | Coordonnées bancaires | idem | Admin → Réglages : bénéficiaire, banque, RIB réel (affichés seulement après une demande d'abonnement) |
-| TVA | mention « Article 6 du CGI » à faire valider (91-II-3° probable) | Validation par un comptable |
+| TVA | mention « TVA non applicable – statut auto-entrepreneur » (l’ancienne référence à l’article 6 était fausse) | Validation par un comptable |
 | CNDP | déclaration non faite | Déposer la déclaration |
 | Inscription réelle | non testée de bout en bout (e-mail de confirmation + hCaptcha) | S'inscrire avec une vraie boîte, voir ci-dessous |
 
