@@ -15597,7 +15597,7 @@ async function xlsxRows(buf) {
             for (;;) { const { done, value } = await rd.read(); if (done) break; left -= value.length; if (left < 0) { rd.cancel().catch(() => {}); throw new Error('Fichier Excel trop volumineux une fois ouvert. Gardez seulement la liste à importer.'); } txt += d2.decode(value, { stream: true }); }
             txt += d2.decode();
         } else bad();
-        return txt.replace(/<!--[\s\S]*?-->/g, '');
+        return txt;
     };
     const el = (n, t) => { try { return liXmlTags(typeof n === 'string' ? n : n.inner, t); } catch (e) { return bad(); } };
     const wb = await xml('xl/workbook.xml'), rel = await xml('xl/_rels/workbook.xml.rels'); if (!wb || !rel) bad();
@@ -15606,7 +15606,7 @@ async function xlsxRows(buf) {
     const tgt = (el(rel, 'Relationship').find(x => x.attr('Id') === rid) || bad()).attr('Target') || bad();
     const want = tgt.startsWith('/') ? tgt.slice(1) : 'xl/' + tgt.replace(/^\.\//, ''), known = Object.keys(files).find(k => k === want); if (!known) bad();   // seulement un fichier réellement présent dans l'archive
     const sheet = await xml(known); if (!sheet) bad();
-    const plain = (n) => el(n.inner.replace(/<(?:[\w.-]+:)?rPh[\s>][\s\S]*?<\/(?:[\w.-]+:)?rPh>/g, ''), 't').map(t => liXmlText(t.inner)).join('');
+    const plain = (n) => { const ph = el(n, 'rPh').map(x => x.inner); return el(n, 't').filter((t, i, all) => !ph.length || i < all.length - ph.length).map(t => liXmlText(t.inner)).join(''); };   // rPh : aide phonétique japonaise, placée après le texte
     const ssd = await xml('xl/sharedStrings.xml'), ss = ssd ? el(ssd, 'si').map(plain) : [];
     const rows = [];
     for (const r of el(sheet, 'row')) {
