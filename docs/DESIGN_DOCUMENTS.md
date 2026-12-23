@@ -18,7 +18,7 @@ Montants : `totalHT`, `totalTVA`, `totalTTC` et lignes du document. Paiements re
 Numéro dérivé `REÇU <n° facture>-<rang>`. Montant reçu, mode, référence, facture concernée, solde avant, total payé, reste dû après. Solde non affiché si la facture est annulée par un avoir. **Aucun reçu** si le paiement a un statut autre que confirmé/enregistré (garde-fou : les paiements n'ont pas encore de statut dans les données) ou un montant nul. Mention : « atteste uniquement le paiement effectivement enregistré… non fiscal ».
 
 ## À faire valider (comptable) : non modifié par ce design
-- Mention « TVA non applicable - Article 6 du CGI (Statut Auto-Entrepreneur) » (texte conservé tel quel).
+- Mention « TVA non applicable – statut auto-entrepreneur » (corrigée le 23/12/2026).
 - Mention « Attention : TVA appliquée. Vérifiez votre statut fiscal. » : message d'alerte interne imprimé sur le document client ; à discuter (il serait préférable de ne pas l'imprimer).
 - Identifiants affichés si renseignés : ICE, IF, RC, CNSS, Patente ; mentions légales obligatoires selon la forme juridique, pénalités de retard, escompte, indemnité de recouvrement : **non ajoutées**, à valider puis rendre configurables.
 - Valeur juridique d'un devis signé (« Bon pour accord ») et d'un reçu.
