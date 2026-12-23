@@ -15538,6 +15538,19 @@ function liProduct(g, notes, defTva) {
     const al = liNumber(g('stockAlert')); o.stockAlert = Number.isFinite(al) && al > 0 ? al : 0;
     return o;
 }
+// Lecture minimale du XML d'Excel, en texte pur : aucun élément de page n'est créé. Parcours linéaire ; balise non fermée = fichier refusé.
+function liXmlText(t) { return String(t).replace(/<!\[CDATA\[([\s\S]*?)\]\]>|&(#x[0-9a-f]{1,6}|#\d{1,7}|lt|gt|amp|quot|apos);/gi, (m, cd, e) => { if (cd !== undefined) return cd; const k = e.toLowerCase(), n = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" }[k]; if (n) return n; const c = k[1] === 'x' ? parseInt(k.slice(2), 16) : +k.slice(1); return c > 0 && c <= 0x10ffff ? String.fromCodePoint(c) : ''; }); }
+function liXmlTags(txt, name) {
+    const open = new RegExp('<(?:[\\w.-]+:)?' + name + '(?=[\\s/>])', 'g'), close = new RegExp('</(?:[\\w.-]+:)?' + name + '\\s*>', 'g'), out = []; let m;
+    while ((m = open.exec(txt))) {
+        let i = open.lastIndex, q = ''; for (; i < txt.length; i++) { const c = txt[i]; if (q) { if (c === q) q = ''; } else if (c === '"' || c === "'") q = c; else if (c === '>') break; }
+        if (i >= txt.length) throw new Error('XML'); const self = txt[i - 1] === '/', attrs = txt.slice(open.lastIndex, self ? i - 1 : i); let inner = '', end = i + 1;
+        if (!self) { close.lastIndex = end; const c = close.exec(txt); if (!c) throw new Error('XML'); inner = txt.slice(end, c.index); end = close.lastIndex; }
+        out.push({ attr: (n) => { const a = attrs.match(new RegExp('(?:^|\\s)' + n + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\')')); return a ? liXmlText(a[1] !== undefined ? a[1] : a[2]) : null; }, inner });
+        open.lastIndex = end;
+    }
+    return out;
+}
 // Plan d'import : ne touche pas au stockage
 function planListImport(kind, rows, existing, opts) {
     const h = liHeader(kind, rows || []);
@@ -15584,27 +15597,27 @@ async function xlsxRows(buf) {
             for (;;) { const { done, value } = await rd.read(); if (done) break; left -= value.length; if (left < 0) { rd.cancel().catch(() => {}); throw new Error('Fichier Excel trop volumineux une fois ouvert. Gardez seulement la liste à importer.'); } txt += d2.decode(value, { stream: true }); }
             txt += d2.decode();
         } else bad();
-        const doc = new DOMParser().parseFromString(txt, 'application/xml'); if (doc.getElementsByTagName('parsererror').length) bad(); return doc;
+        return txt.replace(/<!--[\s\S]*?-->/g, '');
     };
-    const el = (n, t) => Array.from(n.getElementsByTagNameNS('*', t));
+    const el = (n, t) => { try { return liXmlTags(typeof n === 'string' ? n : n.inner, t); } catch (e) { return bad(); } };
     const wb = await xml('xl/workbook.xml'), rel = await xml('xl/_rels/workbook.xml.rels'); if (!wb || !rel) bad();
-    const sh = el(wb, 'sheet').find(x => (x.getAttribute('state') || 'visible') === 'visible') || bad();
-    const rid = sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') || sh.getAttribute('r:id');
-    const tgt = (el(rel, 'Relationship').find(x => x.getAttribute('Id') === rid) || bad()).getAttribute('Target');
+    const sh = el(wb, 'sheet').find(x => (x.attr('state') || 'visible') === 'visible') || bad();
+    const rid = sh.attr('[\\w.-]+:id');
+    const tgt = (el(rel, 'Relationship').find(x => x.attr('Id') === rid) || bad()).attr('Target') || bad();
     const want = tgt.startsWith('/') ? tgt.slice(1) : 'xl/' + tgt.replace(/^\.\//, ''), known = Object.keys(files).find(k => k === want); if (!known) bad();   // seulement un fichier réellement présent dans l'archive
     const sheet = await xml(known); if (!sheet) bad();
-    const plain = (n) => el(n, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('');
+    const plain = (n) => el(n.inner.replace(/<(?:[\w.-]+:)?rPh[\s>][\s\S]*?<\/(?:[\w.-]+:)?rPh>/g, ''), 't').map(t => liXmlText(t.inner)).join('');
     const ssd = await xml('xl/sharedStrings.xml'), ss = ssd ? el(ssd, 'si').map(plain) : [];
     const rows = [];
     for (const r of el(sheet, 'row')) {
         const out = []; let next = 0;
         for (const c of el(r, 'c')) {
-            const ref = (c.getAttribute('r') || '').match(/^[A-Z]{1,3}/); let col = next; if (ref) { col = 0; for (const ch of ref[0]) col = col * 26 + ch.charCodeAt(0) - 64; col--; }
+            const ref = (c.attr('r') || '').match(/^[A-Z]{1,3}/); let col = next; if (ref) { col = 0; for (const ch of ref[0]) col = col * 26 + ch.charCodeAt(0) - 64; col--; }
             next = col + 1; if (col > 199) continue;
-            const t = c.getAttribute('t'), v = el(c, 'v')[0], val = v ? v.textContent : '';
+            const t = c.attr('t'), v = el(c, 'v')[0], val = v ? liXmlText(v.inner) : '';
             out[col] = t === 's' ? (ss[+val] || '') : t === 'inlineStr' ? plain(c) : t === 'str' || t === 'd' ? val : t === 'b' ? (val === '1' ? 'oui' : 'non') : t === 'e' ? '' : val === '' ? '' : Number(val);
         }
-        const idx = parseInt(r.getAttribute('r'), 10); if (idx > 0 && idx <= 100000) while (rows.length < idx - 1) rows.push([]);
+        const idx = parseInt(r.attr('r'), 10); if (idx > 0 && idx <= 100000) while (rows.length < idx - 1) rows.push([]);
         rows.push(out);
         if (rows.length > 100000) break;
     }
