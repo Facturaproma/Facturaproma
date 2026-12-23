@@ -7765,7 +7765,11 @@ const Sync = {
         } catch (e) { return false; }
     },
     _lock(fn) { return navigator.locks && navigator.locks.request ? navigator.locks.request('fp-sync-' + Storage._currentUserId, fn) : fn(); },
-    push(key) { return this._lock(() => this._push(key)); },
+    async push(key) {
+        const r = await this._lock(() => this._push(key));
+        if (r === 'ok' && SyncManager.pendingChanges.some(c => c.key === key)) { SyncManager.pendingChanges = SyncManager.pendingChanges.filter(c => c.key !== key); SyncManager.savePendingChanges(); SyncManager.updateUI(); }   // envoyé : plus rien en attente
+        return r;
+    },
     async _push(key) {
         const uid = Storage._currentUserId, T = () => supaClient.from('user_data');
         const later = () => { SyncManager.addPendingChange({ type: 'storage', key }); this.soon(); return 'kept'; };
