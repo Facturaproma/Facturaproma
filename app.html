@@ -15591,7 +15591,8 @@ async function xlsxRows(buf) {
     const sh = el(wb, 'sheet').find(x => (x.getAttribute('state') || 'visible') === 'visible') || bad();
     const rid = sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') || sh.getAttribute('r:id');
     const tgt = (el(rel, 'Relationship').find(x => x.getAttribute('Id') === rid) || bad()).getAttribute('Target');
-    const sheet = await xml(tgt.startsWith('/') ? tgt.slice(1) : 'xl/' + tgt.replace(/^\.\//, '')); if (!sheet) bad();
+    const want = tgt.startsWith('/') ? tgt.slice(1) : 'xl/' + tgt.replace(/^\.\//, ''), known = Object.keys(files).find(k => k === want); if (!known) bad();   // seulement un fichier réellement présent dans l'archive
+    const sheet = await xml(known); if (!sheet) bad();
     const plain = (n) => el(n, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('');
     const ssd = await xml('xl/sharedStrings.xml'), ss = ssd ? el(ssd, 'si').map(plain) : [];
     const rows = [];
